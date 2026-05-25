@@ -14,6 +14,8 @@ pub mod waitlist;
 pub mod wrapper;
 use std::sync::{Arc, atomic::AtomicUsize};
 
+pub use decode::PackStats;
+
 use threadpool::ThreadPool;
 
 use crate::{

@@ -2,10 +2,11 @@
 //! and populates caches/metadata for downstream consumers.
 
 use std::{
+    fs::File,
     io::{self, BufRead, Cursor, ErrorKind, Read},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
     thread::{self, JoinHandle},
@@ -75,6 +76,44 @@ struct SharedParams {
     pub caches: Arc<Caches>,
     pub cache_objs_mem_size: Arc<AtomicUsize>,
     pub callback: Arc<dyn Fn(MetaAttached<Entry, EntryMeta>) + Sync + Send>,
+}
+
+/// Object type summary for a decoded pack file.
+///
+/// Delta objects are counted by their pack representation, so an object that is
+/// stored as an offset-delta or ref-delta contributes to `deltas` rather than to
+/// its rebuilt commit/tree/blob/tag type.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct PackStats {
+    pub total: usize,
+    pub commits: usize,
+    pub trees: usize,
+    pub blobs: usize,
+    pub tags: usize,
+    pub deltas: usize,
+}
+
+impl PackStats {
+    fn record_entry(&mut self, entry: &MetaAttached<Entry, EntryMeta>) {
+        self.total += 1;
+
+        if entry.meta.is_delta.unwrap_or(false) {
+            self.deltas += 1;
+            return;
+        }
+
+        match entry.inner.obj_type {
+            ObjectType::Commit => self.commits += 1,
+            ObjectType::Tree => self.trees += 1,
+            ObjectType::Blob => self.blobs += 1,
+            ObjectType::Tag => self.tags += 1,
+            _ => {}
+        }
+    }
+
+    fn type_total(&self) -> usize {
+        self.commits + self.trees + self.blobs + self.tags + self.deltas
+    }
 }
 
 impl Drop for Pack {
@@ -274,6 +313,35 @@ impl Pack {
                 )))
             }
         }
+    }
+
+    /// Decode a pack file from disk and return object count/type statistics.
+    pub fn stats(path: impl AsRef<Path>) -> Result<PackStats, GitError> {
+        let file = File::open(path)?;
+        let mut reader = io::BufReader::new(file);
+        let mut pack = Pack::new(None, None, None, true);
+        let stats = Arc::new(Mutex::new(PackStats::default()));
+        let stats_for_callback = stats.clone();
+
+        pack.decode(
+            &mut reader,
+            move |entry| {
+                stats_for_callback.lock().unwrap().record_entry(&entry);
+            },
+            None::<fn(ObjectHash)>,
+        )?;
+
+        let stats = stats.lock().unwrap().clone();
+        if stats.total != pack.number || stats.type_total() != stats.total {
+            return Err(GitError::InvalidPackFile(format!(
+                "pack stats mismatch: header={}, decoded={}, typed={}",
+                pack.number,
+                stats.total,
+                stats.type_total()
+            )));
+        }
+
+        Ok(stats)
     }
 
     /// Decodes a pack object from a given Read and BufRead source and returns the object as a [`CacheObject`].
